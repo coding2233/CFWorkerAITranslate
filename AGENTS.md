@@ -4,7 +4,7 @@
 
 ## 项目定位
 
-一个运行在 Cloudflare Workers 上的翻译服务，用 Workers AI 的免费额度提供两类兼容接口：
+一个运行在 Cloudflare Workers 上的**中英互译**服务，用 Workers AI 的免费额度提供两类兼容接口，并内置 ECDICT 中英双向词典（不消耗 AI）：
 
 - **DeepLX 风格**：`POST /translate`（JSON 进、`code/data` 出），面向 DeepLX 生态；
 - **DeepL 官方风格**：`POST /v2/translate` 与 `/translate` 的表单请求（`translations[]` 出），面向 Easydict 等标准客户端。
@@ -14,12 +14,16 @@
 ## 目录结构与职责
 
 ```text
-src/index.js       唯一运行时代码。路由、鉴权、请求体解析、模型链（主 + 兜底）与降级、错误映射全在这里。
+src/index.js       唯一运行时代码。路由、鉴权、请求体解析、模型链（主 + 兜底）与降级、错误映射、中英限制和 ECDICT 双词典查询全在这里。
 scripts/deploy.mjs 交互式部署脚本：登录检查、Worker 命名、Token、可选自定义域名、部署（自动注入 git SHA 作为构建标识）与线上自测；仅用 Node 内置模块。
-test/worker.test.js Node 内置 test runner 测试；`env.AI` 使用 stub，不访问 Cloudflare。
+scripts/download-dictionary.mjs 下载 ECDICT CSV 到 .dictionary/。
+scripts/build-dictionary-kv.mjs  流式解析 ECDICT，生成正向英文→中文分片和反向中文→英文候选索引分片。
+scripts/import-dictionary-kv.mjs 把 .dictionary/kv/*.json 批量写入 CACHE KV（支持 --local/--remote/--from）。
+test/worker.test.js Node 内置 test runner 测试；`env.AI` 与 `env.CACHE` 使用 stub，不访问 Cloudflare。
 .github/workflows/ci.yml  GitHub Actions：push / pull_request 时跑 check + test。
-wrangler.toml      部署配置。AI binding、可调变量、可选 KV；不放任何密钥。
-package.json       仅开发期脚本：dev / deploy / deploy:interactive / check / test；无运行时依赖。
+wrangler.toml      部署配置。AI binding、可调变量、可选 KV（缓存/熔断/词典共用 CACHE）；不放任何密钥。
+THIRD_PARTY_NOTICES.md  ECDICT 数据集 MIT 许可声明。
+package.json       仅开发期脚本：dev / deploy / deploy:interactive / check / test / dictionary:*；无运行时依赖（csv-parse 仅用于构建词典，是 devDependency）。
 README.md          面向第一次接触仓库的使用文档（接口、部署、变量、限制）。
 AGENTS.md          本文件：维护约定与技术约束。
 LICENSE            MIT 许可证（Copyright (c) 2026 AITranslate contributors）。
@@ -30,7 +34,7 @@ LICENSE            MIT 许可证（Copyright (c) 2026 AITranslate contributors�
 - `src/index.js` 必须保持**零第三方依赖**，只用 Workers 运行时 API（`fetch`、`crypto.subtle`、`env.AI`、可选的 `env.CACHE`）。
 - `wrangler.toml` 的 `main` 只指向 `src/index.js`。
 - 不要新增构建步骤。`node --check src/index.js` 能过即可部署。
-- 测试不得访问真实 Cloudflare 服务或消耗 Workers AI 配额；AI 调用一律用 stub 替换。
+- 测试不得访问真实 Cloudflare 服务或消耗 Workers AI 配额；AI / KV 调用一律用 stub 替换。
 
 ## 关键技术约束
 
@@ -90,6 +94,7 @@ X-Auth-Key: <token>
 
 - Content-Type 缺失或标错时：先试 JSON，失败再试表单。
 - 字段名固定为 `text`、`source_lang`、`target_lang`、`tag_handling`；缺省 `source_lang=auto`、`target_lang=en`（对齐参考实现）。
+- **只支持中英互译**：`resolveLang` 接受 `EN` / `EN-*` 与 `ZH` / `ZH-*`（`ZH-CN` / `ZH-HANS` / `ZH-HANT` / `ZH-TW` 等），其他语言必须 400，不能再退化成任意语言提示。
 - 不要新增「看起来支持但实际不生效」的字段（如 `formality`、`context`、`glossary`）。
 
 ### 4. 响应格式
@@ -98,8 +103,9 @@ X-Auth-Key: <token>
   - DeepLX：`{code, id, data, alternatives, source_lang, target_lang, method}`；批量时 `data` 为数组。
   - DeepL 官方：`{translations: [{detected_source_language, text}]}`；`auto` 时 `detected_source_language` 固定为 `"AUTO"`（无真实语言检测）。
 - `/translate` 表单请求走 DeepL 官方响应；`/v2/translate` 无论 JSON 还是表单都走官方响应。
+- `/dictionary` 是词典结构化查询（GET `?q=` / POST `text`/`q`/`word`，需要 Token），成功返回 `{code, query, direction, source_lang, target_lang, translatedText, entries:[{word, phonetic, translation}]}`；未命中 404，KV 未绑定或词典未导入完成 503。
 - 错误响应统一为 `{code, message}`，且 HTTP 状态码与 `code` 相同。
-- `GET /` 回显 `{code, message, build, model, fallback_model, endpoints, limits}`。`build` 取自部署时注入的 `BUILD` 变量，未注入时必须是 `null`，不要为它造默认值。它是判断「线上跑的是哪份代码」的唯一凭据——wrangler 打包后堆栈行号与仓库不一致，别用行号反推版本；`-dirty` 后缀代表部署的是未提交改动。
+- `GET /` 回显 `{code, message, build, model, fallback_model, endpoints, limits, languages, dictionary}`。`build` 取自部署时注入的 `BUILD` 变量，未注入时必须是 `null`，不要为它造默认值。它是判断「线上跑的是哪份代码」的唯一凭据——wrangler 打包后堆栈行号与仓库不一致，别用行号反推版本；`-dirty` 后缀代表部署的是未提交改动。
 
 ### 5. 模型切换
 
@@ -126,6 +132,22 @@ X-Auth-Key: <token>
 - 输出清洗要处理：BOM、`<think>`/reasoning 块、`<text>` 包裹、代码块、成对引号、`Translation:` 类前缀。
 - 批量结果顺序必须与输入顺序一致。
 
+### 7. 内置词典（ECDICT，KV）
+
+- 词典复用 `env.CACHE` KV，不新增 binding；未绑定或未导入完成时自动跳过，不得影响 AI 翻译。
+- 正向（英文查中文）：
+  - 元数据 key `dictionary:ecdict:v1:metadata`，`JSON {ready, version, entries}`；
+  - 分片 key `dictionary:ecdict:v1:shard:<first2>`，`Record<normalizedKey, [word, phonetic, translation]>`；
+  - 与 tyx2000/translator 的 `dictionary:ecdict:v1` 格式兼容，normalize 规则必须与 `src/index.js` 的 `normalizeDictionaryKey` 一致。
+- 反向（中文查英文）：
+  - 元数据 key `dictionary:ecdict-rev:v1:metadata`，分片 key `dictionary:ecdict-rev:v1:shard:<0000..1023>`；
+  - 分片是 `Record<normalizedChineseTerm, string[]>`（最多 8 个 forward key，按词频/考试标签排序）；
+  - 分片号必须由 UTF-16 code unit 的 FNV-1a 哈希 `% 1024` 得出，`src/index.js` 与 `scripts/build-dictionary-kv.mjs` 两处实现必须一致；
+  - 反向命中的详情通过对应正向分片取词条，不把释义重复存两份。
+- 词典命中在 `translateItem` 里位于缓存/配额检查之前：直接返回，不调用 AI、不写 AI 缓存、不受 `3036` 配额熔断影响；未命中才走 AI。
+- 中文查询只接受短词/短语（`isChineseDictionaryInput`：<=30 字符、无内部空白/标点、含 CJK），避免整句触发词典查询；未命中回退 AI。
+- 词典构建/导入脚本：`dictionary:download` → `dictionary:build` → `dictionary:import:remote`；导入脚本先写 `ready:false`，分片全部写完才写 `9998-forward-metadata.json` / `9999-reverse-metadata.json`。脚本只写 `.dictionary/`（已 gitignore），大文件不得提交。
+
 ## 本地开发与验证
 
 ```bash
@@ -145,7 +167,9 @@ npm run deploy          # 交互脚本会自动注入构建标识；手动部署
 3. 表单单条 `/translate`（应返回 `translations[0].text`，Easydict 形态）；
 4. 表单批量 `/v2/translate`；
 5. 无 token → 401；带 `DeepL-Auth-Key` → 200；
-6. 缺 `text` → 400；超 1500 字符 → 413。
+6. 缺 `text` → 400；超 1500 字符 → 413；非中英语言（如 `JA`）→ 400；
+7. 词典导入后：`GET /dictionary?q=apple` 返回英文→中文词条；`POST /dictionary {"text":"苹果"}` 返回中文→英文词条；
+8. 词典命中时不调用 AI（看 `npx wrangler tail` 无 `[ai-error]` / 配额不减少）；词典未命中仍回退 AI。
 
 改模型链或错误映射时，再用探针 Worker（见第 1 节）在边缘验这三条降级路径：
 
@@ -157,7 +181,8 @@ npm run deploy          # 交互脚本会自动注入构建标识；手动部署
 
 - **不要硬编码任何密钥、Token、账号 ID、子域名或真实部署地址**。示例一律用 `<your-domain>`、`<token>` 这类占位符。
 - 不要把 `.dev.vars`、`.wrangler/`、`.wrangler-home/`、`.env*` 提交进仓库。
-- 不新增依赖；确需新增时先说明理由并确认能被 wrangler 打包。
+- 运行时代码不新增依赖；构建脚本允许 devDependency（当前仅 `csv-parse` 用于流式解析 ECDICT CSV），不得被 `src/index.js` 引入或进入 Worker 打包。
+- 修改词典格式/排序/分片算法时必须同时改 `src/index.js` 与 `scripts/build-dictionary-kv.mjs`，并更新测试；ECDICT 许可声明见 `THIRD_PARTY_NOTICES.md`。
 - 部署要带构建标识：`scripts/deploy.mjs` 自动注入 `--var BUILD:<git short SHA>`（工作区未提交时带 `-dirty`），手动部署自行补上。不要把 SHA 写死进 `wrangler.toml`，也不要在 `src/index.js` 里维护手写版本号——两处版本一定会漂移。
 - 改路由或响应字段必须同步更新 `README.md` 与 `AGENTS.md`。
 - 未验证的能力写进「已知限制」，不要写进「支持」。

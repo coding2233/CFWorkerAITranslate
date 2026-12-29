@@ -3,12 +3,13 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 [![CI](https://github.com/JosephusZhou/CFWorkerAITranslate/actions/workflows/ci.yml/badge.svg)](https://github.com/JosephusZhou/CFWorkerAITranslate/actions/workflows/ci.yml)
 
-用 **Cloudflare Workers AI** 免费额度提供 DeepLX / DeepL 兼容的翻译接口。主模型 `@cf/mistralai/mistral-small-3.1-24b-instruct`，兜底模型 `@cf/ibm-granite/granite-4.0-h-micro`，单文件实现、无第三方运行时依赖。
+用 **Cloudflare Workers AI** 免费额度提供 DeepLX / DeepL 兼容的**中英互译**接口，并内置基于 ECDICT 的本地词典（英文查中文 + 中文查英文）。主模型 `@cf/mistralai/mistral-small-3.1-24b-instruct`，兜底模型 `@cf/ibm-granite/granite-4.0-h-micro`，单文件运行时代码、无第三方运行时依赖。
 
 适合这些场景：
 
 - 给 Easydict 等支持「自定义 DeepL 接口」的客户端做后端；
-- 需要一个零运维、按天限额的轻量翻译 API；
+- 需要一个零运维、按天限额的轻量中英翻译 API；
+- 单词/短语查词走本地 KV 词典，不消耗 Workers AI 配额；
 - 想换模型做实验，但不想自己搭服务。
 
 ## 目录结构
@@ -17,10 +18,14 @@
 .
 ├── src/index.js                          # Worker 实现（唯一运行时代码）
 ├── scripts/deploy.mjs                    # 交互式部署脚本（登录/命名/Token/域名/自测）
+├── scripts/download-dictionary.mjs       # 下载 ECDICT CSV 到 .dictionary/
+├── scripts/build-dictionary-kv.mjs       # 生成正向词典 + 反向中英候选索引 KV 分片
+├── scripts/import-dictionary-kv.mjs      # 把词典分片上传到 CACHE KV
 ├── test/worker.test.js                   # Node 内置 test runner 测试
 ├── .github/workflows/ci.yml              # GitHub Actions CI
 ├── wrangler.toml                         # AI binding、变量、可选 KV
-├── package.json                          # dev / deploy / deploy:interactive / check / test 脚本
+├── THIRD_PARTY_NOTICES.md                # ECDICT MIT 许可证声明
+├── package.json                          # dev / deploy / check / test / dictionary 脚本
 ├── README.md
 ├── AGENTS.md                             # 给后续维护者/AI 的约定与约束
 └── LICENSE                               # MIT
@@ -215,13 +220,20 @@ curl -s "https://<worker-name>.<你的子域名>.workers.dev/"
   "build": "1a2b3c4",
   "model": "@cf/mistralai/mistral-small-3.1-24b-instruct",
   "fallback_model": "@cf/ibm-granite/granite-4.0-h-micro",
-  "endpoints": ["/translate", "/v2/translate"],
-  "limits": { "max_total_chars": 1500, "max_items": 30 }
+  "endpoints": ["/translate", "/v2/translate", "/dictionary"],
+  "limits": { "max_total_chars": 1500, "max_items": 30 },
+  "languages": ["zh", "en"],
+  "dictionary": {
+    "enabled": true,
+    "forward_prefix": "dictionary:ecdict:v1",
+    "reverse_prefix": "dictionary:ecdict-rev:v1"
+  }
 }
 ```
 
 - `build` 是部署时注入的 git short SHA；带 `-dirty` 说明部署的是**未提交**的改动（线上代码和那个 commit 并不完全一致）；为 `null` 说明这次部署没注入。
 - `model` / `fallback_model` 只回显配置值，**不测试模型可用性**——模型是否已下架要看真实请求的 `410`，或跑 `npx wrangler ai models list` 对照。
+- `dictionary.enabled` 只表示是否绑定了 `CACHE` KV；词典数据是否已经导入看 `/dictionary` 的 503 / 404 响应。
 
 ### 9. 查看实时日志
 
@@ -247,12 +259,15 @@ Easydict 会把 API 地址原样作为请求 URL，不会在末尾追加 `/v2/tr
 | `/translate` | `POST` | JSON（DeepLX 风格） | `{code, id, data, alternatives, source_lang, target_lang, method}` |
 | `/translate` | `POST` | 表单（DeepL 官方风格） | `{translations: [{detected_source_language, text}]}` |
 | `/v2/translate` | `POST` | JSON 或表单 | `{translations: [{detected_source_language, text}]}` |
+| `/dictionary` | `GET` | 查询参数 `q` / `text` | 词典结构化词条（中英双向） |
+| `/dictionary` | `POST` | JSON 或表单，字段 `text` / `q` / `word` | 词典结构化词条（中英双向） |
 | `/translate` | `GET` | — | 纯文本 `Please use POST method :)` |
-| `/` | `GET` | — | 构建标识、主模型、兜底模型与限制信息 |
+| `/` | `GET` | — | 构建标识、模型、限制与词典配置信息 |
 | `/v1/translate` | 任意 | — | `501`（未实现） |
 
+- **只支持中英互译**：`source_lang` 缺省 `auto`，`target_lang` 缺省 `en`；接受 `EN` / `EN-*` 与 `ZH` / `ZH-*`（如 `ZH-CN`、`ZH-HANS`、`ZH-HANT`），其他语言返回 `400`。
 - `text` 传字符串是单条，传字符串数组是批量（表单里重复 `text` 字段等价于批量）。
-- `source_lang` 缺省 `auto`，`target_lang` 缺省 `en`。
+- 翻译接口会先尝试本地词典：英文单词/短语查中文、中文词/短语查英文命中时**直接返回词典结果，不调用 AI、不消耗 Neurons、也不受配额熔断影响**；未命中才走 Workers AI。
 - `tag_handling` 支持 `html` / `xml`，会把标签替换成占位符保护起来，翻译后还原。
 - `Content-Type` 缺失或标错时，会先按 JSON 解析，失败再按表单解析。
 - 跨域预检 `OPTIONS` 返回 `204`，响应带 `Access-Control-Allow-*`。
@@ -295,7 +310,7 @@ curl -s https://<你的域名>/v2/translate \
 | `BUILD` | var（部署注入） | 未注入 → `null` | git short SHA，`GET /` 的 `build` 字段；工作区未提交时带 `-dirty` |
 | `TOKEN` | secret | 空 | 设置后启用鉴权；为空则不校验（公网部署务必设置） |
 | `AI` | AI binding | `[ai]` | 必需，名称必须与代码里的 `env.AI` 一致 |
-| `CACHE` | KV binding | 未绑定 | 可选；启用精确缓存与配额熔断 |
+| `CACHE` | KV binding | 未绑定 | 可选；同一 KV 存放翻译缓存、配额熔断标记与 ECDICT 中英双向词典分片；未绑定时词典不生效，翻译照常走 AI |
 
 `package.json` 脚本：
 
@@ -304,8 +319,12 @@ curl -s https://<你的域名>/v2/translate \
 | `npm run dev` | 本地开发服务器（默认 8787） |
 | `npm run deploy` | 部署到 Cloudflare |
 | `npm run deploy:interactive` | 交互式部署：登录、命名、Token、可选域名、部署与自测 |
-| `npm run check` | 语法自检（`src/index.js` 与 `scripts/deploy.mjs`） |
+| `npm run check` | 语法自检（`src/index.js` 与 `scripts/*.mjs`） |
 | `npm test` | 运行 Node 内置测试（stub AI，不访问 Cloudflare、不消耗配额） |
+| `npm run dictionary:download` | 下载 ECDICT CSV 到 `.dictionary/ecdict.csv` |
+| `npm run dictionary:build` | 生成正向词典与反向中英索引 KV 批量文件到 `.dictionary/kv/` |
+| `npm run dictionary:import:local` | 导入词典分片到本地 wrangler KV |
+| `npm run dictionary:import:remote` | 导入词典分片到线上 `CACHE` KV |
 
 ## 测试
 
@@ -313,7 +332,7 @@ curl -s https://<你的域名>/v2/translate \
 npm test
 ```
 
-测试覆盖 JSON / 表单两种请求体、`/translate` 与 `/v2/translate` 两种响应、HTML 占位符还原、鉴权各形式、400/401/404/405/413/410/429/503 错误语义，以及模型链降级：主模型上游报错重试、`410` 停用直接换兜底、兜底接不住 `AUTO` 时跳过它、`3036` 配额不换模型、混用模型的结果不写缓存。上游返回同时覆盖老的 `{ response }` 与 OpenAI 兼容的 `choices[].message.content` 两种结构。`env.AI` 全部使用 stub，不会发起真实推理。
+测试覆盖 JSON / 表单两种请求体、`/translate` 与 `/v2/translate` 两种响应、HTML 占位符还原、鉴权各形式、400/401/404/405/413/410/429/503 错误语义，以及模型链降级：主模型上游报错重试、`410` 停用直接换兜底、兜底接不住 `AUTO` 时跳过它、`3036` 配额不换模型、混用模型的结果不写缓存。上游返回同时覆盖老的 `{ response }` 与 OpenAI 兼容的 `choices[].message.content` 两种结构。词典部分用内存 KV 测试中英双向查询、词典命中不调用 AI、不受配额熔断影响、`/dictionary` 结构化返回与 404/503/401，以及非中英语言码返回 400。`env.AI` 全部使用 stub，不会发起真实推理。
 
 ## 切换模型
 
@@ -348,9 +367,9 @@ npm run deploy
 
 > M2M100 不支持自动检测，调用时必须显式传 `source_lang`，否则返回 `400`。
 
-## 启用 KV 缓存（可选）
+## 启用 KV 缓存与内置词典（ECDICT）
 
-KV 用于精确缓存翻译结果，并在配额耗尽时写入当天熔断标记。不启用也不影响基本翻译。
+同一个 `CACHE` KV 承载三部分数据：翻译精确缓存（`tr:v1:*`）、配额熔断标记（`quota:exhausted:*`）和 ECDICT 中英双向词典（`dictionary:ecdict:v1:*` 正向英文→中文，`dictionary:ecdict-rev:v1:*` 反向中文→英文）。不启用也不影响基本翻译，只是没有缓存也没有词典命中。
 
 ```bash
 npx wrangler kv namespace create CACHE
@@ -364,11 +383,59 @@ binding = "CACHE"
 id = "<返回的 namespace id>"
 ```
 
-把这段内容追加到 `wrangler.toml`（或取消文件末尾注释并填入 id），然后重新部署：
+把这段内容追加到 `wrangler.toml`（或取消文件末尾注释并填入 id），然后部署：
 
 ```bash
 npm run deploy
 ```
+
+### 导入词典数据
+
+词典数据来自 [ECDICT](https://github.com/skywind3000/ECDICT)（MIT，见 `THIRD_PARTY_NOTICES.md`），不提交进仓库，按下面步骤生成并导入：
+
+```bash
+npm install
+npm run dictionary:download      # 下载 ecdict.csv 到 .dictionary/
+npm run dictionary:build         # 生成正向分片 + 中文查英文反向索引到 .dictionary/kv/
+npm run dictionary:import:local  # 可选：导入本地 wrangler dev 的 KV
+npm run dictionary:import:remote # 导入线上 CACHE KV
+```
+
+说明：
+
+- 正向字典沿用 `dictionary:ecdict:v1:shard:<aa>` 分片（700 个字母前缀分片），兼容 tyx2000/translator 的词典格式；
+- 反向索引由 ECDICT 的中文释义自动提取（含常用形容词去「的/地/得」、常见礼貌/问候语别名），按 FNV 哈希分成 1024 个分片 `dictionary:ecdict-rev:v1:shard:0000..1023`，每项保存按词频/考试标签排序后的最多 8 个英文候选；
+- 导入脚本先写两个 `ready:false` 元数据，再按顺序写全部分片，最后才写 `9998-forward-metadata.json` / `9999-reverse-metadata.json` 把 `ready` 置为 `true`；中途失败可以 `npm run dictionary:import:remote -- --from=5000-reverse-shards-0003.json` 续传；
+- 词典就绪后，`/translate`、`/v2/translate` 的单词/短语命中会跳过 AI 直接返回：英文→中文返回词条释义，中文→英文返回排名第一的英文词；未命中仍回退 AI 翻译，不影响整句翻译；
+- `/dictionary` 提供结构化查询（需要 Token，与翻译接口一致）：
+
+```bash
+curl -s 'https://<你的域名>/dictionary?q=apple' \
+  -H 'Authorization: DeepL-Auth-Key <你的 TOKEN>'
+
+curl -s 'https://<你的域名>/dictionary' \
+  -H 'Content-Type: application/json' \
+  -H 'Authorization: DeepL-Auth-Key <你的 TOKEN>' \
+  -d '{"text":"苹果"}'
+```
+
+返回示例：
+
+```json
+{
+  "code": 200,
+  "query": "苹果",
+  "direction": "zh-en",
+  "source_lang": "ZH",
+  "target_lang": "EN",
+  "translatedText": "apple",
+  "entries": [
+    { "word": "apple", "phonetic": "/'æpl/", "translation": "n. 苹果, 家伙\n[医] 苹果" }
+  ]
+}
+```
+
+反向查询按 ECDICT 中文释义精确匹配（简体中文为主），不做分词或模糊搜索；`/dictionary` 未命中返回 404，KV 未绑定或词典尚未导入完成返回 503。
 
 ## 鉴权
 
@@ -393,7 +460,9 @@ HTTP 状态码与响应体 `code` 一致：
 | 场景 | HTTP / code | 说明 |
 |---|---|---|
 | 缺少 `text` / 请求体无法解析 | 400 | `No text provided` / `Invalid JSON payload` |
-| `target_lang` 缺失或非法 | 400 | `target_lang is required` |
+| `target_lang` 缺失或非法 | 400 | `target_lang is required`；非中英语言返回 `Only Chinese (ZH) and English (EN) are supported` |
+| 词典未命中 / 词典未就绪 | 404 / 503 | 仅 `/dictionary`；翻译接口命中才用词典，未命中回退 AI |
+| 词典查询缺少 `q`/`text` | 400 | `No text provided` |
 | Token 无效 | 401 | `Invalid access token` |
 | 方法不允许 | 405 | 响应头带 `Allow` |
 | 超过字符数或段数上限 | 413 | 与 DLX 的 1500 字符语义一致 |
@@ -426,6 +495,9 @@ HTTP 状态码与响应体 `code` 一致：
 | `detected_source_language` | 只回显请求的 `source_lang`；`auto` 时返回 `"AUTO"`，**不做真实语言检测** |
 | `formality` / `glossary` | 未支持，不会假装生效 |
 | `/v1/translate` | 未实现，返回 501 |
+| 除中英以外的语言 | 不支持；`EN-*` / `ZH-*` 变体可用，其余语言码返回 400 |
+| 中文查英文词典 | 基于 ECDICT 中文释义反向索引，按精确词条匹配，不做分词/模糊搜索/整句词典翻译；以简体中文词条为主，词条排序是自动打分结果 |
+| 词典 KV 一致性 | KV 为最终一致；重新导入词典后边缘节点可能有短暂缓存延迟；未导入完成时翻译自动回退 AI |
 | `tag_handling` | 正则级保护，不解析嵌套/畸形 HTML，也不保护标签内部文本与实体 |
 | 流式输出（SSE） | 未实现，只有一次性 JSON |
 | 超长文档 | 默认按 DLX 语义返回 413；调高 `MAX_TOTAL_CHARS` 后需自行分段 |

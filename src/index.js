@@ -14,54 +14,26 @@
 const DEFAULT_MODEL = '@cf/mistralai/mistral-small-3.1-24b-instruct';
 const DEFAULT_FALLBACK_MODEL = '@cf/ibm-granite/granite-4.0-h-micro';
 const PLACEHOLDER_RE = /⟦\s*(\d+)\s*⟧/g;
+const DICTIONARY_PREFIX = 'dictionary:ecdict:v1';
+const DICTIONARY_METADATA_KEY = `${DICTIONARY_PREFIX}:metadata`;
+const DICTIONARY_REVERSE_PREFIX = 'dictionary:ecdict-rev:v1';
+const DICTIONARY_REVERSE_METADATA_KEY = `${DICTIONARY_REVERSE_PREFIX}:metadata`;
+const DICTIONARY_REVERSE_SHARDS = 1024;
+const DICTIONARY_REVERSE_LIMIT = 8;
 
-/** 可直接映射的 DeepL 语言码 -> [ISO 639-1, 提示用语言名] */
+/** 只支持中英互译：DeepL 语言码 -> [ISO 639-1, 提示用语言名] */
 const LANGS = {
   EN: ['en', 'English'],
   'EN-US': ['en', 'English (US)'],
   'EN-GB': ['en', 'English (UK)'],
   ZH: ['zh', 'Simplified Chinese'],
+  'ZH-CN': ['zh', 'Simplified Chinese'],
+  'ZH-SG': ['zh', 'Simplified Chinese'],
   'ZH-HANS': ['zh', 'Simplified Chinese'],
   'ZH-HANT': ['zh', 'Traditional Chinese'],
-  JA: ['ja', 'Japanese'],
-  KO: ['ko', 'Korean'],
-  DE: ['de', 'German'],
-  'DE-CH': ['de', 'German'],
-  FR: ['fr', 'French'],
-  'FR-CA': ['fr', 'Canadian French'],
-  ES: ['es', 'Spanish'],
-  'ES-419': ['es', 'Latin American Spanish'],
-  IT: ['it', 'Italian'],
-  PT: ['pt', 'Portuguese'],
-  'PT-BR': ['pt', 'Brazilian Portuguese'],
-  'PT-PT': ['pt', 'European Portuguese'],
-  RU: ['ru', 'Russian'],
-  AR: ['ar', 'Arabic'],
-  TR: ['tr', 'Turkish'],
-  NL: ['nl', 'Dutch'],
-  PL: ['pl', 'Polish'],
-  UK: ['uk', 'Ukrainian'],
-  VI: ['vi', 'Vietnamese'],
-  TH: ['th', 'Thai'],
-  ID: ['id', 'Indonesian'],
-  MS: ['ms', 'Malay'],
-  HI: ['hi', 'Hindi'],
-  SV: ['sv', 'Swedish'],
-  DA: ['da', 'Danish'],
-  FI: ['fi', 'Finnish'],
-  NO: ['no', 'Norwegian'],
-  CS: ['cs', 'Czech'],
-  RO: ['ro', 'Romanian'],
-  HU: ['hu', 'Hungarian'],
-  EL: ['el', 'Greek'],
-  HE: ['he', 'Hebrew'],
-  BG: ['bg', 'Bulgarian'],
-  SK: ['sk', 'Slovak'],
-  SL: ['sl', 'Slovenian'],
-  ET: ['et', 'Estonian'],
-  LV: ['lv', 'Latvian'],
-  LT: ['lt', 'Lithuanian'],
-  AUTO: ['auto', 'the source language (auto-detect it)'],
+  'ZH-TW': ['zh', 'Traditional Chinese'],
+  'ZH-HK': ['zh', 'Traditional Chinese'],
+  AUTO: ['auto', 'the source language (Chinese or English)'],
 };
 
 class AppError extends Error {
@@ -85,6 +57,12 @@ export default {
 
     try {
       if (path === '/' && request.method === 'GET') return handleRoot(env);
+      if (path === '/dictionary') {
+        if (request.method === 'GET' || request.method === 'POST') {
+          return await handleDictionary(request, env, url);
+        }
+        return jsonResponse(405, { code: 405, message: 'Method not allowed' }, { Allow: 'GET, POST' });
+      }
       if (path === '/translate') {
         if (request.method === 'GET') return textResponse(200, 'Please use POST method :)');
         if (request.method === 'POST') return await handleTranslate(request, env, url, false);
@@ -119,8 +97,47 @@ function handleRoot(env) {
     build: env.BUILD || null,
     model: cfg.model,
     fallback_model: cfg.fallbackModel || null,
-    endpoints: ['/translate', '/v2/translate'],
+    endpoints: ['/translate', '/v2/translate', '/dictionary'],
     limits: { max_total_chars: cfg.maxTotalChars, max_items: cfg.maxItems },
+    languages: ['zh', 'en'],
+    dictionary: {
+      enabled: Boolean(env.CACHE),
+      forward_prefix: DICTIONARY_PREFIX,
+      reverse_prefix: DICTIONARY_REVERSE_PREFIX,
+    },
+  });
+}
+
+async function handleDictionary(request, env, url) {
+  requireToken(request, url, env);
+
+  let query = '';
+  if (request.method === 'GET') {
+    query = url.searchParams.get('q') ?? url.searchParams.get('text') ?? '';
+  } else {
+    const { body } = await readRequestBody(request);
+    const value = body && (body.q ?? body.text ?? body.word);
+    query = typeof value === 'string' ? value : '';
+  }
+  const trimmed = query.trim();
+  if (!trimmed) throw new AppError(400, 'No text provided');
+  if (trimmed.length > 160) throw new AppError(400, 'Query is too long');
+
+  const result = await lookupDictionaryQuery(env, trimmed, true);
+  if (!result.available) {
+    throw new AppError(503, 'Dictionary is not ready; import dictionary KV data first');
+  }
+  if (!result.entries.length) throw new AppError(404, 'Word not found in dictionary');
+
+  const forward = result.direction === 'en-zh';
+  return jsonResponse(200, {
+    code: 200,
+    query: trimmed,
+    direction: result.direction,
+    source_lang: forward ? 'EN' : 'ZH',
+    target_lang: forward ? 'ZH' : 'EN',
+    translatedText: forward ? result.entries[0].translation : result.entries[0].word,
+    entries: result.entries,
   });
 }
 
@@ -282,12 +299,211 @@ function resolveLang(raw, allowAuto) {
   const known = LANGS[upper];
   if (known) return { auto: false, iso: known[0], name: known[1] };
 
-  // 未知语言码：退化为 ISO 前两位 + 原值作为提示，交给模型判断。
-  return { auto: false, iso: upper.toLowerCase().split('-')[0], name: value };
+  // 只做中英互译：接受 EN-* / ZH-* 变体，其余语言明确拒绝。
+  if (/^EN(?:-|$)/.test(upper)) return { auto: false, iso: 'en', name: 'English' };
+  if (/^ZH(?:-|$)/.test(upper)) {
+    const traditional = /HANT|TW|HK|MO/.test(upper);
+    return {
+      auto: false,
+      iso: 'zh',
+      name: traditional ? 'Traditional Chinese' : 'Simplified Chinese',
+    };
+  }
+  throw new AppError(400, 'Only Chinese (ZH) and English (EN) are supported');
 }
 
 function normalizeTagHandling(value) {
   return value === 'html' || value === 'xml' ? value : undefined;
+}
+
+// ---------------------------------------------------------------------------
+// Dictionary (ECDICT via KV; en->zh forward + zh->en reverse index)
+// ---------------------------------------------------------------------------
+
+function containsCjk(value) {
+  return /[\u3400-\u9fff]/.test(String(value ?? ''));
+}
+
+function normalizeDictionaryKey(value) {
+  return String(value ?? '')
+    .normalize('NFKC')
+    .trim()
+    .toLowerCase()
+    .replace(/[\u2018\u2019]/g, "'")
+    .replace(/[\u2010-\u2015]/g, '-')
+    .replace(/\s+/g, ' ')
+    .replace(/[.!?]+$/, '')
+    .trim();
+}
+
+function dictionaryShardName(value) {
+  const first = value[0] ?? '_';
+  const second = value[1];
+  return `${first}${second && /[a-z]/.test(second) ? second : '_'}`;
+}
+
+function isDictionaryLookupKey(value) {
+  if (!value || value.length > 160 || !/^[a-z]/.test(value) || containsCjk(value)) return false;
+  if (value.split(' ').length > 12) return false;
+  return /^[a-z0-9][a-z0-9 '&(),./:-]*$/.test(value);
+}
+
+function normalizeChineseDictionaryKey(value) {
+  return String(value ?? '')
+    .normalize('NFKC')
+    .replace(/\s+/g, '')
+    .replace(/^[\s。.!！?？:：;；,，、]+|[\s。.!！?？:：;；,，、]+$/g, '')
+    .trim();
+}
+
+function isChineseDictionaryKey(value) {
+  if (!value || value.length > 30 || !containsCjk(value)) return false;
+  return /^[\u3400-\u9fffA-Za-z0-9_\-·]+$/.test(value);
+}
+
+function isChineseDictionaryInput(value) {
+  const stripped = String(value ?? '')
+    .trim()
+    .replace(/[。.!！?？:：;；,，、]+$/g, '');
+  return (
+    Boolean(stripped) &&
+    stripped.length <= 30 &&
+    containsCjk(stripped) &&
+    !/[,\s，。！？；;.!?]/.test(stripped)
+  );
+}
+
+function reverseDictionaryShardName(value) {
+  let hash = 2166136261;
+  for (let i = 0; i < value.length; i++) {
+    hash ^= value.charCodeAt(i);
+    hash = Math.imul(hash, 16777619);
+  }
+  return String((hash >>> 0) % DICTIONARY_REVERSE_SHARDS).padStart(4, '0');
+}
+
+function normalizeDictionaryPhonetic(value) {
+  const phonetic = typeof value === 'string' ? value.replace(/\s+/g, ' ').trim() : '';
+  if (!phonetic || /^[/\[].*[/\]]$/.test(phonetic)) return phonetic;
+  return `/${phonetic}/`;
+}
+
+function normalizeDictionaryTranslation(value) {
+  return String(value ?? '')
+    .replace(/\r\n?/g, '\n')
+    .split('\n')
+    .map((line) => line.trim())
+    .filter(Boolean)
+    .join('\n')
+    .trim();
+}
+
+function dictionaryEntryFromRaw(raw) {
+  if (!Array.isArray(raw) || raw.length < 3) return null;
+  const word = String(raw[0] ?? '').trim();
+  if (!word) return null;
+  return {
+    word,
+    phonetic: normalizeDictionaryPhonetic(raw[1]),
+    translation: normalizeDictionaryTranslation(raw[2]),
+  };
+}
+
+async function lookupEnglishDictionary(env, query, requireReady = false) {
+  const result = { available: true, direction: 'en-zh', entries: [] };
+  if (!env.CACHE) {
+    result.available = false;
+    return result;
+  }
+  if (requireReady) {
+    const metadata = await env.CACHE.get(DICTIONARY_METADATA_KEY, 'json');
+    if (!metadata?.ready) {
+      result.available = false;
+      return result;
+    }
+  }
+  const key = normalizeDictionaryKey(query);
+  if (!isDictionaryLookupKey(key)) return result;
+  const shard = await env.CACHE.get(
+    `${DICTIONARY_PREFIX}:shard:${dictionaryShardName(key)}`,
+    'json',
+  );
+  const entry = dictionaryEntryFromRaw(shard?.[key]);
+  if (entry) result.entries.push(entry);
+  return result;
+}
+
+async function resolveDictionaryEntries(env, candidates) {
+  const keys = candidates.slice(0, DICTIONARY_REVERSE_LIMIT);
+  const shardNames = [...new Set(keys.map((key) => dictionaryShardName(key)))];
+  const shardEntries = await Promise.all(
+    shardNames.map(async (name) => {
+      const data = await env.CACHE.get(`${DICTIONARY_PREFIX}:shard:${name}`, 'json');
+      return [name, data && typeof data === 'object' ? data : {}];
+    }),
+  );
+  const shards = new Map(shardEntries);
+  const entries = [];
+  for (const key of keys) {
+    const entry = dictionaryEntryFromRaw(shards.get(dictionaryShardName(key))?.[key]);
+    if (entry) entries.push(entry);
+  }
+  return entries;
+}
+
+async function lookupChineseDictionary(env, query, requireReady = false) {
+  const result = { available: true, direction: 'zh-en', entries: [] };
+  if (!env.CACHE) {
+    result.available = false;
+    return result;
+  }
+  if (requireReady) {
+    const metadata = await env.CACHE.get(DICTIONARY_REVERSE_METADATA_KEY, 'json');
+    if (!metadata?.ready) {
+      result.available = false;
+      return result;
+    }
+  }
+  if (!isChineseDictionaryInput(query)) return result;
+  const term = normalizeChineseDictionaryKey(query);
+  if (!isChineseDictionaryKey(term)) return result;
+  const shard = await env.CACHE.get(
+    `${DICTIONARY_REVERSE_PREFIX}:shard:${reverseDictionaryShardName(term)}`,
+    'json',
+  );
+  const candidates = Array.isArray(shard?.[term]) ? shard[term] : [];
+  if (!candidates.length) return result;
+  result.entries = await resolveDictionaryEntries(env, candidates);
+  return result;
+}
+
+async function lookupDictionaryQuery(env, query, requireReady = false) {
+  if (containsCjk(query)) return lookupChineseDictionary(env, query, requireReady);
+  return lookupEnglishDictionary(env, query, requireReady);
+}
+
+async function lookupDictionaryForTranslation(env, text, source, target) {
+  if (!env.CACHE) return null;
+  if (!source.auto) {
+    if (source.iso === 'en' && target.iso === 'zh') {
+      const result = await lookupEnglishDictionary(env, text);
+      return result.entries[0]?.translation ?? null;
+    }
+    if (source.iso === 'zh' && target.iso === 'en') {
+      const result = await lookupChineseDictionary(env, text);
+      return result.entries[0]?.word ?? null;
+    }
+    return null;
+  }
+  if (target.iso === 'zh' && !containsCjk(text)) {
+    const result = await lookupEnglishDictionary(env, text);
+    return result.entries[0]?.translation ?? null;
+  }
+  if (target.iso === 'en' && containsCjk(text)) {
+    const result = await lookupChineseDictionary(env, text);
+    return result.entries[0]?.word ?? null;
+  }
+  return null;
 }
 
 // ---------------------------------------------------------------------------
@@ -313,6 +529,10 @@ async function translateMany(env, cfg, texts, source, target, tagHandling) {
 
 async function translateItem(env, cfg, text, source, target, tagHandling) {
   if (!text.trim()) return text;
+
+  // 词典命中直接返回，不调用 AI、不消耗 Neurons，也不受配额熔断影响。
+  const dictionaryHit = await lookupDictionaryForTranslation(env, text, source, target);
+  if (dictionaryHit != null) return dictionaryHit;
 
   const cached = await cacheGet(env, cfg.model, source, target, tagHandling, text);
   if (cached != null) return cached;
@@ -478,8 +698,8 @@ function extractText(result) {
 function buildPrompt(source, target, model, strict) {
   const sourceName = source.auto ? LANGS.AUTO[1] : source.name;
   const lines = [
-    'You are a translation engine, not an assistant.',
-    `Translate the text inside <text>...</text> from ${sourceName} to ${target.name}.`,
+    'You are a Chinese-English translation engine, not an assistant.',
+    `Translate the text inside <text>...</text> from ${sourceName} to ${target.name}. Only Chinese and English are supported.`,
     '',
     'Rules:',
     '1. Output ONLY the translation. Do not explain, annotate, quote, or add labels.',
@@ -698,7 +918,7 @@ async function cachePut(env, model, source, target, tagHandling, sourceText, tra
 }
 
 async function cacheKey(model, source, target, tagHandling, text) {
-  const data = `${model}|${source.iso}|${target.iso}|${tagHandling || ''}|${text}`;
+  const data = `${model}|${source.name}|${target.name}|${tagHandling || ''}|${text}`;
   const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(data));
   const hex = [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, '0')).join('');
   return `tr:v1:${hex}`;

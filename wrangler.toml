@@ -1,5 +1,6 @@
 # 部署入口：`wrangler dev` / `wrangler deploy` 均读取此文件。
 # 代码里读取的 binding 名称：env.AI、env.CACHE；变量名见 src/index.js 的 readConfig()。
+# 本项目只做中英互译；可选 KV（CACHE）同时承载翻译缓存、配额熔断和 ECDICT 双词典数据。
 name = "ai-deeplx"
 main = "src/index.js"
 compatibility_date = "2026-10-01"
@@ -52,9 +53,13 @@ CACHE_TTL = "86400"
 # - TOKEN 用 `npx wrangler secret put TOKEN` 写入（本地可用 .dev.vars 临时覆盖）
 # - 不设置 TOKEN 则接口无鉴权，公网部署前务必配置
 
-# 可选：启用 KV 做精确缓存 + 配额熔断标记。
+# 可选：启用 KV 做精确缓存 + 配额熔断标记 + 内置词典。
 # 账号侧需先创建资源：`npx wrangler kv namespace create CACHE`，
 # 再把返回的 id 填入下面并取消注释。
+# 词典数据（ECDICT 正向词条 + 中文查英文反向索引）也写进同一个 KV：
+#   npm run dictionary:download && npm run dictionary:build
+#   npm run dictionary:import:remote
+# 未导入词典时不影响翻译，只是查不到词典命中（自动回退 Workers AI）。
 # [[kv_namespaces]]
 # binding = "CACHE"
 # id = "<your-kv-namespace-id>"

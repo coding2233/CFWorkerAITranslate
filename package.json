@@ -7,10 +7,15 @@
     "dev": "wrangler dev",
     "deploy": "wrangler deploy",
     "deploy:interactive": "node scripts/deploy.mjs",
-    "check": "node --check src/index.js && node --check scripts/deploy.mjs",
-    "test": "node --test"
+    "check": "node --check src/index.js && node --check scripts/deploy.mjs && node --check scripts/download-dictionary.mjs && node --check scripts/build-dictionary-kv.mjs && node --check scripts/import-dictionary-kv.mjs",
+    "test": "node --test",
+    "dictionary:download": "node scripts/download-dictionary.mjs",
+    "dictionary:build": "node scripts/build-dictionary-kv.mjs",
+    "dictionary:import:local": "node scripts/import-dictionary-kv.mjs --local",
+    "dictionary:import:remote": "node scripts/import-dictionary-kv.mjs --remote"
   },
   "devDependencies": {
+    "csv-parse": "^7.0.1",
     "wrangler": "^4.0.0"
   }
 }

@@ -737,4 +737,217 @@ test('GET / 回显构建标识与模型配置，未注入 BUILD 时为 null', as
 
   const noBuild = await readJson(await worker.fetch(new Request(BASE, { method: 'GET' }), createEnv()));
   assert.equal(noBuild.body.build, null);
+  assert.deepEqual(noBuild.body.languages, ['zh', 'en']);
+  assert.ok(noBuild.body.endpoints.includes('/dictionary'));
+  assert.equal(noBuild.body.dictionary.enabled, false);
+});
+
+// ---------------------------------------------------------------------------
+// 中英互译限制与内置词典（无 AI）
+// ---------------------------------------------------------------------------
+
+function reverseShardName(value) {
+  let hash = 2166136261;
+  for (let i = 0; i < value.length; i += 1) {
+    hash ^= value.charCodeAt(i);
+    hash = Math.imul(hash, 16777619);
+  }
+  return String((hash >>> 0) % 1024).padStart(4, '0');
+}
+
+function createDictionaryKv(extra = {}) {
+  const store = new Map();
+  const forward = {
+    apple: ['apple', "'æpl", 'n. 苹果, 家伙\n[医] 苹果'],
+    hello: ['hello', "hә'lәu", 'interj. 喂, 嘿'],
+  };
+  const reverse = {
+    苹果: ['apple'],
+    你好: ['hello'],
+  };
+  store.set(
+    'dictionary:ecdict:v1:metadata',
+    JSON.stringify({ ready: true, version: 'test', entries: Object.keys(forward).length }),
+  );
+  store.set('dictionary:ecdict:v1:shard:ap', JSON.stringify({ apple: forward.apple }));
+  store.set('dictionary:ecdict:v1:shard:he', JSON.stringify({ hello: forward.hello }));
+  store.set(
+    'dictionary:ecdict-rev:v1:metadata',
+    JSON.stringify({ ready: true, version: 'test', entries: Object.keys(reverse).length, pairs: 2 }),
+  );
+  for (const [term, candidates] of Object.entries(reverse)) {
+    store.set(
+      `dictionary:ecdict-rev:v1:shard:${reverseShardName(term)}`,
+      JSON.stringify({ [term]: candidates }),
+    );
+  }
+  for (const [key, value] of Object.entries(extra)) store.set(key, value);
+  return {
+    async get(key, type) {
+      const value = store.get(key);
+      if (value === undefined) return null;
+      return type === 'json' ? JSON.parse(value) : value;
+    },
+    async put(key, value) {
+      store.set(key, value);
+    },
+  };
+}
+
+function dictionaryEnv(extra = {}) {
+  const calls = [];
+  const env = createEnv({
+    CACHE: createDictionaryKv(extra),
+    AI: {
+      run: async () => {
+        calls.push('ai');
+        throw new Error('dictionary hit must not call AI');
+      },
+    },
+  });
+  return { env, calls };
+}
+
+test('英文查中文命中词典时不调用 AI', async () => {
+  const { env, calls } = dictionaryEnv();
+  const { status, body } = await readJson(
+    await worker.fetch(
+      jsonRequest('/translate', { text: 'apple', source_lang: 'auto', target_lang: 'ZH' }, AUTH),
+      env,
+    ),
+  );
+
+  assert.equal(status, 200, JSON.stringify(body));
+  assert.equal(body.data, 'n. 苹果, 家伙\n[医] 苹果');
+  assert.equal(calls.length, 0);
+});
+
+test('中文查英文命中词典时返回英文并跳过 AI', async () => {
+  const { env, calls } = dictionaryEnv();
+  const { status, body } = await readJson(
+    await worker.fetch(
+      jsonRequest('/translate', { text: '苹果。', target_lang: 'EN' }, AUTH),
+      env,
+    ),
+  );
+
+  assert.equal(status, 200, JSON.stringify(body));
+  assert.equal(body.data, 'apple');
+  assert.equal(calls.length, 0);
+});
+
+test('词典命中不受 AI 配额熔断影响', async () => {
+  const today = new Date().toISOString().slice(0, 10);
+  const { env, calls } = dictionaryEnv({ [`quota:exhausted:${today}`]: '1' });
+  const { status, body } = await readJson(
+    await worker.fetch(
+      jsonRequest('/translate', { text: '苹果', target_lang: 'EN' }, AUTH),
+      env,
+    ),
+  );
+
+  assert.equal(status, 200, JSON.stringify(body));
+  assert.equal(body.data, 'apple');
+  assert.equal(calls.length, 0);
+});
+
+test('GET /dictionary 支持英文查中文并返回结构化词条', async () => {
+  const { env } = dictionaryEnv();
+  const response = await worker.fetch(
+    new Request(`${BASE}/dictionary?q=apple`, { method: 'GET', headers: AUTH }),
+    env,
+  );
+  const { status, body } = await readJson(response);
+
+  assert.equal(status, 200, JSON.stringify(body));
+  assert.equal(body.code, 200);
+  assert.equal(body.direction, 'en-zh');
+  assert.equal(body.source_lang, 'EN');
+  assert.equal(body.target_lang, 'ZH');
+  assert.equal(body.translatedText, 'n. 苹果, 家伙\n[医] 苹果');
+  assert.equal(body.entries.length, 1);
+  assert.equal(body.entries[0].word, 'apple');
+  assert.equal(body.entries[0].phonetic, "/'æpl/");
+  assert.match(body.entries[0].translation, /苹果/);
+});
+
+test('POST /dictionary 支持中文查英文', async () => {
+  const { env } = dictionaryEnv();
+  const { status, body } = await readJson(
+    await worker.fetch(
+      jsonRequest('/dictionary', { text: '苹果' }, AUTH),
+      env,
+    ),
+  );
+
+  assert.equal(status, 200, JSON.stringify(body));
+  assert.equal(body.direction, 'zh-en');
+  assert.equal(body.source_lang, 'ZH');
+  assert.equal(body.target_lang, 'EN');
+  assert.equal(body.translatedText, 'apple');
+  assert.equal(body.entries[0].word, 'apple');
+  assert.equal(body.entries[0].phonetic, "/'æpl/");
+});
+
+test('词典未命中返回 404，未配置/未导入 KV 时返回 503', async () => {
+  const { env } = dictionaryEnv();
+  const miss = await readJson(
+    await worker.fetch(new Request(`${BASE}/dictionary?q=notaword`, { headers: AUTH }), env),
+  );
+  assert.equal(miss.status, 404);
+  assert.equal(miss.body.code, 404);
+
+  const noKv = await readJson(
+    await worker.fetch(new Request(`${BASE}/dictionary?q=apple`, { headers: AUTH }), createEnv()),
+  );
+  assert.equal(noKv.status, 503);
+
+  const emptyKv = await readJson(
+    await worker.fetch(
+      new Request(`${BASE}/dictionary?q=apple`, { headers: AUTH }),
+      createEnv({ CACHE: { get: async () => null, put: async () => {} } }),
+    ),
+  );
+  assert.equal(emptyKv.status, 503);
+});
+
+test('/dictionary 也需要鉴权', async () => {
+  const { env } = dictionaryEnv();
+  const { status, body } = await readJson(
+    await worker.fetch(new Request(`${BASE}/dictionary?q=apple`, { method: 'GET' }), env),
+  );
+
+  assert.equal(status, 401);
+  assert.equal(body.code, 401);
+});
+
+test('只支持中英互译：其他目标语言返回 400', async () => {
+  const env = createEnv();
+  const { status, body } = await readJson(
+    await worker.fetch(
+      jsonRequest('/translate', { text: 'Hello', target_lang: 'JA' }, AUTH),
+      env,
+    ),
+  );
+
+  assert.equal(status, 400);
+  assert.equal(body.code, 400);
+  assert.match(body.message, /Only Chinese.*English/i);
+});
+
+test('语言码变体 zh-CN / EN-US 仍可用', async () => {
+  const env = createEnv();
+  const { status, body } = await readJson(
+    await worker.fetch(
+      jsonRequest(
+        '/translate',
+        { text: 'Hello, world!', source_lang: 'EN-US', target_lang: 'zh-CN' },
+        AUTH,
+      ),
+      env,
+    ),
+  );
+
+  assert.equal(status, 200, JSON.stringify(body));
+  assert.equal(body.data, '你好，世界！');
 });
