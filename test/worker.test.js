@@ -758,7 +758,17 @@ function reverseShardName(value) {
 function createDictionaryKv(extra = {}) {
   const store = new Map();
   const forward = {
-    apple: ['apple', "'æpl", 'n. 苹果, 家伙\n[医] 苹果'],
+    apple: [
+      'apple',
+      "'æpl",
+      'n. 苹果, 家伙\n[医] 苹果',
+      'n. fruit with red or yellow or green skin\nn. native Eurasian tree',
+      's:apples',
+      'zk gk',
+      3,
+      1,
+    ],
+    // 旧格式（仅 3 项）仍须兼容。
     hello: ['hello', "hә'lәu", 'interj. 喂, 嘿'],
   };
   const reverse = {
@@ -869,6 +879,29 @@ test('GET /dictionary 支持英文查中文并返回结构化词条', async () =
   assert.equal(body.entries[0].word, 'apple');
   assert.equal(body.entries[0].phonetic, "/'æpl/");
   assert.match(body.entries[0].translation, /苹果/);
+  assert.deepEqual(body.entries[0].pos, ['n.']);
+  assert.equal(
+    body.entries[0].definition,
+    'n. fruit with red or yellow or green skin\nn. native Eurasian tree',
+  );
+  assert.equal(body.entries[0].exchange, 's:apples');
+  assert.deepEqual(body.entries[0].forms, { plural: 'apples' });
+  assert.deepEqual(body.entries[0].tags, ['zk', 'gk']);
+  assert.equal(body.entries[0].collins, 3);
+  assert.equal(body.entries[0].oxford, 1);
+});
+
+test('旧格式词典词条（仅 word/phonetic/translation）仍可查询', async () => {
+  const { env } = dictionaryEnv();
+  const { status, body } = await readJson(
+    await worker.fetch(new Request(`${BASE}/dictionary?q=hello`, { headers: AUTH }), env),
+  );
+
+  assert.equal(status, 200, JSON.stringify(body));
+  assert.equal(body.entries[0].word, 'hello');
+  assert.deepEqual(body.entries[0].pos, ['interj.']);
+  assert.equal(body.entries[0].definition, undefined);
+  assert.equal(body.entries[0].forms, undefined);
 });
 
 test('POST /dictionary 支持中文查英文', async () => {
@@ -887,6 +920,8 @@ test('POST /dictionary 支持中文查英文', async () => {
   assert.equal(body.translatedText, 'apple');
   assert.equal(body.entries[0].word, 'apple');
   assert.equal(body.entries[0].phonetic, "/'æpl/");
+  assert.deepEqual(body.entries[0].pos, ['n.']);
+  assert.equal(body.entries[0].definition, 'n. fruit with red or yellow or green skin\nn. native Eurasian tree');
 });
 
 test('词典未命中返回 404，未配置/未导入 KV 时返回 503', async () => {

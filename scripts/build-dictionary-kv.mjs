@@ -88,6 +88,17 @@ function reverseShardName(value) {
   return String((hash >>> 0) % REVERSE_SHARDS).padStart(4, "0");
 }
 
+function positiveInt(value) {
+  const number = Number(value);
+  return Number.isFinite(number) && number > 0 ? number : 0;
+}
+
+function compactExtras(...values) {
+  const extras = values;
+  while (extras.length && !extras[extras.length - 1]) extras.pop();
+  return extras;
+}
+
 function stripLeadingTags(value) {
   let current = value;
   for (let i = 0; i < 4; i += 1) {
@@ -199,7 +210,15 @@ for await (const record of parser) {
   const shard = shards.get(shardName(key));
   if (!shard) continue;
   const phonetic = cleanField(record.phonetic);
-  shard[key] = [word, phonetic, translation];
+  const extras = compactExtras(
+    cleanField(record.definition),
+    cleanField(record.exchange),
+    cleanField(record.tag),
+    positiveInt(record.collins),
+    positiveInt(record.oxford),
+  );
+  // 前 3 项保持与 tyx2000/translator 兼容；后续依次是英文释义、词形变化、考试标签、Collins、Oxford。
+  shard[key] = [word, phonetic, translation, ...extras];
 
   const baseScore = entryRankScore(record, key);
   for (const info of extractChineseTerms(translation)) {

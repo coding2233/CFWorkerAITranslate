@@ -403,7 +403,7 @@ npm run dictionary:import:remote # 导入线上 CACHE KV
 
 说明：
 
-- 正向字典沿用 `dictionary:ecdict:v1:shard:<aa>` 分片（700 个字母前缀分片），兼容 tyx2000/translator 的词典格式；
+- 正向字典沿用 `dictionary:ecdict:v1:shard:<aa>` 分片（700 个字母前缀分片），前 3 项仍为 `[word, phonetic, translation]` 以兼容 tyx2000/translator 的词典格式，后面可选追加英文释义、词形变化、考试标签、Collins / Oxford 评级；旧格式（仅 3 项）词条仍可正常查询；
 - 反向索引由 ECDICT 的中文释义自动提取（含常用形容词去「的/地/得」、常见礼貌/问候语别名），按 FNV 哈希分成 1024 个分片 `dictionary:ecdict-rev:v1:shard:0000..1023`，每项保存按词频/考试标签排序后的最多 8 个英文候选；
 - 导入脚本先写两个 `ready:false` 元数据，再按顺序写全部分片，最后才写 `9998-forward-metadata.json` / `9999-reverse-metadata.json` 把 `ready` 置为 `true`；中途失败可以 `npm run dictionary:import:remote -- --from=5000-reverse-shards-0003.json` 续传；
 - 词典就绪后，`/translate`、`/v2/translate` 的单词/短语命中会跳过 AI 直接返回：英文→中文返回词条释义，中文→英文返回排名第一的英文词；未命中仍回退 AI 翻译，不影响整句翻译；
@@ -430,10 +430,32 @@ curl -s 'https://<你的域名>/dictionary' \
   "target_lang": "EN",
   "translatedText": "apple",
   "entries": [
-    { "word": "apple", "phonetic": "/'æpl/", "translation": "n. 苹果, 家伙\n[医] 苹果" }
+    {
+      "word": "apple",
+      "phonetic": "/'æpl/",
+      "translation": "n. 苹果, 家伙\n[医] 苹果",
+      "pos": ["n."],
+      "definition": "n. fruit with red or yellow or green skin and sweet to tart crisp whitish flesh\nn. native Eurasian tree widely cultivated in many varieties for its firm rounded edible fruits",
+      "exchange": "s:apples",
+      "forms": { "plural": "apples" },
+      "tags": ["zk", "gk"],
+      "collins": 3,
+      "oxford": 1
+    }
   ]
 }
 ```
+
+词条字段说明：
+
+- `translation`：ECDICT 中文释义（保留行首词性缩写与 `[网络]`/`[医]` 等标签）；
+- `pos`：从中文释义行首提取的词性缩写数组（如 `n.`、`v.`、`a.`），中文释义没有词性时回退英文释义；
+- `definition`：英文释义（ECDICT `definition`，可选）；
+- `exchange` / `forms`：ECDICT 词形变化原始串与解析后的常用形式（`past_tense`、`past_participle`、`present_participle`、`third_person_singular`、`plural`、`comparative`、`superlative`，可选）；
+- `tags`：ECDICT 考试标签数组（如 `zk`、`gk`、`cet4`、`cet6`、`ielts`、`toefl`、`gre`，可选）；
+- `collins` / `oxford`：Collins 1–5 星与 Oxford 收录标记，未收录时省略（可选）。
+
+ECDICT 数据本身不含例句，因此词典接口不返回例句。
 
 反向查询按 ECDICT 中文释义精确匹配（简体中文为主），不做分词或模糊搜索；`/dictionary` 未命中返回 404，KV 未绑定或词典尚未导入完成返回 503。
 
@@ -497,6 +519,7 @@ HTTP 状态码与响应体 `code` 一致：
 | `/v1/translate` | 未实现，返回 501 |
 | 除中英以外的语言 | 不支持；`EN-*` / `ZH-*` 变体可用，其余语言码返回 400 |
 | 中文查英文词典 | 基于 ECDICT 中文释义反向索引，按精确词条匹配，不做分词/模糊搜索/整句词典翻译；以简体中文词条为主，词条排序是自动打分结果 |
+| 词典例句 | ECDICT 不提供例句，`/dictionary` 只返回释义、词性、音标、词形变化、考试标签与词典评级 |
 | 词典 KV 一致性 | KV 为最终一致；重新导入词典后边缘节点可能有短暂缓存延迟；未导入完成时翻译自动回退 AI |
 | `tag_handling` | 正则级保护，不解析嵌套/畸形 HTML，也不保护标签内部文本与实体 |
 | 流式输出（SSE） | 未实现，只有一次性 JSON |

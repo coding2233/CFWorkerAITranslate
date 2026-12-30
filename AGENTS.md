@@ -103,7 +103,7 @@ X-Auth-Key: <token>
   - DeepLX：`{code, id, data, alternatives, source_lang, target_lang, method}`；批量时 `data` 为数组。
   - DeepL 官方：`{translations: [{detected_source_language, text}]}`；`auto` 时 `detected_source_language` 固定为 `"AUTO"`（无真实语言检测）。
 - `/translate` 表单请求走 DeepL 官方响应；`/v2/translate` 无论 JSON 还是表单都走官方响应。
-- `/dictionary` 是词典结构化查询（GET `?q=` / POST `text`/`q`/`word`，需要 Token），成功返回 `{code, query, direction, source_lang, target_lang, translatedText, entries:[{word, phonetic, translation}]}`；未命中 404，KV 未绑定或词典未导入完成 503。
+- `/dictionary` 是词典结构化查询（GET `?q=` / POST `text`/`q`/`word`，需要 Token），成功返回 `{code, query, direction, source_lang, target_lang, translatedText, entries:[{word, phonetic, translation, pos?, definition?, exchange?, forms?, tags?, collins?, oxford?}]}`；未命中 404，KV 未绑定或词典未导入完成 503。
 - 错误响应统一为 `{code, message}`，且 HTTP 状态码与 `code` 相同。
 - `GET /` 回显 `{code, message, build, model, fallback_model, endpoints, limits, languages, dictionary}`。`build` 取自部署时注入的 `BUILD` 变量，未注入时必须是 `null`，不要为它造默认值。它是判断「线上跑的是哪份代码」的唯一凭据——wrangler 打包后堆栈行号与仓库不一致，别用行号反推版本；`-dirty` 后缀代表部署的是未提交改动。
 
@@ -137,8 +137,9 @@ X-Auth-Key: <token>
 - 词典复用 `env.CACHE` KV，不新增 binding；未绑定或未导入完成时自动跳过，不得影响 AI 翻译。
 - 正向（英文查中文）：
   - 元数据 key `dictionary:ecdict:v1:metadata`，`JSON {ready, version, entries}`；
-  - 分片 key `dictionary:ecdict:v1:shard:<first2>`，`Record<normalizedKey, [word, phonetic, translation]>`；
-  - 与 tyx2000/translator 的 `dictionary:ecdict:v1` 格式兼容，normalize 规则必须与 `src/index.js` 的 `normalizeDictionaryKey` 一致。
+  - 分片 key `dictionary:ecdict:v1:shard:<first2>`，`Record<normalizedKey, [word, phonetic, translation, definition?, exchange?, tag?, collins?, oxford?]>`（可选字段尾部缺失时直接截断；运行时必须同时兼容只有前 3 项的旧词条）；
+  - 与 tyx2000/translator 的 `dictionary:ecdict:v1` 格式兼容（前 3 项不变），normalize 规则必须与 `src/index.js` 的 `normalizeDictionaryKey` 一致；
+  - `pos` 与 `forms` 在运行时从 `translation`/`exchange` 派生，不单独存 KV；`definition` 是英文释义，ECDICT 不提供例句。
 - 反向（中文查英文）：
   - 元数据 key `dictionary:ecdict-rev:v1:metadata`，分片 key `dictionary:ecdict-rev:v1:shard:<0000..1023>`；
   - 分片是 `Record<normalizedChineseTerm, string[]>`（最多 8 个 forward key，按词频/考试标签排序）；

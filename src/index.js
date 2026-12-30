@@ -388,7 +388,7 @@ function normalizeDictionaryPhonetic(value) {
   return `/${phonetic}/`;
 }
 
-function normalizeDictionaryTranslation(value) {
+function normalizeDictionaryText(value) {
   return String(value ?? '')
     .replace(/\r\n?/g, '\n')
     .split('\n')
@@ -398,15 +398,68 @@ function normalizeDictionaryTranslation(value) {
     .trim();
 }
 
+const DICTIONARY_POS_RE = /^([a-z]{1,12})\.(?:\s|$)/i;
+const DICTIONARY_EXCHANGE_LABELS = {
+  p: 'past_tense',
+  d: 'past_participle',
+  i: 'present_participle',
+  '3': 'third_person_singular',
+  s: 'plural',
+  r: 'comparative',
+  t: 'superlative',
+};
+
+function extractDictionaryPos(text) {
+  const pos = [];
+  for (const line of text.split('\n')) {
+    const match = line.trim().match(DICTIONARY_POS_RE);
+    if (!match) continue;
+    const tag = `${match[1].toLowerCase()}.`;
+    if (!pos.includes(tag)) pos.push(tag);
+  }
+  return pos;
+}
+
+function parseDictionaryExchange(value) {
+  const forms = {};
+  for (const part of value.split('/')) {
+    const index = part.indexOf(':');
+    if (index <= 0) continue;
+    const label = DICTIONARY_EXCHANGE_LABELS[part.slice(0, index).trim()];
+    const form = part.slice(index + 1).trim();
+    if (label && form) forms[label] = form;
+  }
+  return forms;
+}
+
 function dictionaryEntryFromRaw(raw) {
   if (!Array.isArray(raw) || raw.length < 3) return null;
   const word = String(raw[0] ?? '').trim();
   if (!word) return null;
-  return {
+  const translation = normalizeDictionaryText(raw[2]);
+  const definition = normalizeDictionaryText(raw[3]);
+  const entry = {
     word,
     phonetic: normalizeDictionaryPhonetic(raw[1]),
-    translation: normalizeDictionaryTranslation(raw[2]),
+    translation,
   };
+  const pos = extractDictionaryPos(translation);
+  if (!pos.length) pos.push(...extractDictionaryPos(definition));
+  if (pos.length) entry.pos = pos;
+  if (definition) entry.definition = definition;
+  const exchange = normalizeDictionaryText(raw[4]);
+  if (exchange) {
+    entry.exchange = exchange;
+    const forms = parseDictionaryExchange(exchange);
+    if (Object.keys(forms).length) entry.forms = forms;
+  }
+  const tags = normalizeDictionaryText(raw[5]).split(/\s+/).filter(Boolean);
+  if (tags.length) entry.tags = tags;
+  const collins = Number(raw[6]);
+  if (Number.isFinite(collins) && collins > 0) entry.collins = collins;
+  const oxford = Number(raw[7]);
+  if (Number.isFinite(oxford) && oxford > 0) entry.oxford = oxford;
+  return entry;
 }
 
 async function lookupEnglishDictionary(env, query, requireReady = false) {
